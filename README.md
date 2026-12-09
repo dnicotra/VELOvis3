@@ -14,7 +14,7 @@ explored interactively from any viewpoint.
 - colouring by particle ID, charge, $p$, $p_T$, $\eta$, module, and decay origin;
 - automatic legends and adjustable colour ranges;
 - configurable background, transparency, point size, and track width;
-- screenshot export in PNG, BMP, and QOI formats;
+- screenshot export in PNG, BMP, and QOI formats, optionally with a transparent background (PNG, QOI);
 - native desktop and browser versions.
 
 Events are loaded from JSON files in `assets/events/`.

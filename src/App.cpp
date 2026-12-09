@@ -48,11 +48,13 @@ EM_JS(void, download_file, (const char* namePtr, const unsigned char* dataPtr, i
 
 // Image formats supported by this raylib build's ExportImage() (see config.h:
 // SUPPORT_FILEFORMAT_*). Keep in sync if that configuration changes.
-struct ScreenshotFormat { const char* ext; const char* label; const char* mime; };
+// `alpha` marks formats whose files viewers reliably read with transparency.
+// (raylib can write a 32-bit BMP, but most viewers ignore its alpha channel.)
+struct ScreenshotFormat { const char* ext; const char* label; const char* mime; bool alpha; };
 static const ScreenshotFormat kScreenshotFormats[] = {
-    { ".png", "PNG", "image/png" },
-    { ".bmp", "BMP", "image/bmp" },
-    { ".qoi", "QOI", "image/qoi" },
+    { ".png", "PNG", "image/png", true  },
+    { ".bmp", "BMP", "image/bmp", false },
+    { ".qoi", "QOI", "image/qoi", true  },
 };
 static constexpr int kScreenshotFormatCount = (int)(sizeof(kScreenshotFormats) / sizeof(kScreenshotFormats[0]));
 
@@ -270,14 +272,53 @@ void App::RequestScreenshot()
     screenshotPending = true;
 }
 
-void App::CaptureScreenshot()
+bool App::TransparentScreenshot() const
 {
-    if (!screenshotPending) return;
+    return state.screenshotTransparent && kScreenshotFormats[state.screenshotFormat].alpha;
+}
+
+// Renders the scene twice, over black and over white, and recovers the alpha
+// from the difference. With standard alpha blending every composited pixel is
+// P + (1 - A) * background, where P is the premultiplied colour and A the
+// coverage; so (white - black) = 1 - A and black = P, giving straight colour
+// P / A. This is exact for nested translucency (detector overlay, faded layers)
+// and keeps the framebuffer's MSAA anti-aliasing, unlike an offscreen target.
+// Must run inside BeginDrawing(); the caller redraws the normal frame afterwards.
+Image App::RenderTransparentImage()
+{
+    ClearBackground(BLACK);
+    DrawScene();
+    Image onBlack = LoadImageFromScreen();
+
+    ClearBackground(WHITE);
+    DrawScene();
+    Image onWhite = LoadImageFromScreen();
+
+    unsigned char*       px = (unsigned char*)onBlack.data;
+    const unsigned char* pw = (const unsigned char*)onWhite.data;
+    const int count = onBlack.width * onBlack.height;
+    for (int i = 0; i < count; ++i, px += 4, pw += 4) {
+        // Average the three channels' estimates of (1 - A) to cut rounding noise.
+        int diff = (pw[0] - px[0]) + (pw[1] - px[1]) + (pw[2] - px[2]);
+        int a = 255 - (diff + 1) / 3;
+        a = a < 0 ? 0 : (a > 255 ? 255 : a);
+        for (int c = 0; c < 3; ++c) {
+            int v = a ? (px[c] * 255 + a / 2) / a : 0;
+            px[c] = (unsigned char)(v > 255 ? 255 : v);
+        }
+        px[3] = (unsigned char)a;
+    }
+
+    UnloadImage(onWhite);
+    return onBlack;
+}
+
+void App::SaveScreenshot(Image image)
+{
     screenshotPending = false;
 
     const ScreenshotFormat& fmt = kScreenshotFormats[state.screenshotFormat];
     const std::string fileName = ScreenshotName(++screenshotSerial, fmt.ext);
-    Image image = LoadImageFromScreen();
 
 #ifdef __EMSCRIPTEN__
     // No in-memory export exists for non-PNG formats in this raylib build, so
@@ -556,6 +597,18 @@ void App::DrawGui()
             }
             ImGui::EndCombo();
         }
+        {
+            const bool alphaOk = kScreenshotFormats[state.screenshotFormat].alpha;
+            ImGui::BeginDisabled(!alphaOk);
+            bool transparent = state.screenshotTransparent && alphaOk;
+            if (ImGui::Checkbox("Transparent background", &transparent))
+                state.screenshotTransparent = transparent;
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip(alphaOk
+                ? "Screenshots get a transparent background instead of the view colour"
+                : "Not available for %s: choose PNG or QOI",
+                kScreenshotFormats[state.screenshotFormat].label);
+        }
         ImGui::SliderFloat("Move speed", &state.moveSpeed, 0.05f, 3.0f, "%.2f",
                            ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("FOV", &state.camera.fovy, 10.0f, 120.0f, "%.0f deg");
@@ -591,10 +644,19 @@ void App::Frame()
     Update();
 
     BeginDrawing();
-    ClearBackground(state.background);
 
+    // A transparent screenshot needs its own scene passes over fixed
+    // backgrounds; run them first so the normal frame below overwrites them
+    // before anything is presented.
+    if (screenshotPending && TransparentScreenshot())
+        SaveScreenshot(RenderTransparentImage());
+
+    ClearBackground(state.background);
     DrawScene();
-    CaptureScreenshot();
+
+    // Capture before the GUI is drawn so the panel never appears in the image.
+    if (screenshotPending)
+        SaveScreenshot(LoadImageFromScreen());
 
     rlImGuiBegin();
 #ifdef __EMSCRIPTEN__

@@ -30,6 +30,7 @@ struct AppState {
     bool  showBoundingBox = true;
     Color background      = {12, 12, 16, 255};
     int   screenshotFormat = 0;             // index into kScreenshotFormats (App.cpp)
+    bool  screenshotTransparent = false;    // transparent background where the format allows
 };
 
 class App {
@@ -46,7 +47,9 @@ private:
     void DrawScene();         // raylib drawing
     void DrawGui();           // Dear ImGui windows
     void RequestScreenshot(); // queue a capture of the completed frame
-    void CaptureScreenshot(); // write/download the current framebuffer
+    bool  TransparentScreenshot() const; // transparency requested and the format supports it
+    Image RenderTransparentImage();      // scene-only capture with a recovered alpha channel
+    void  SaveScreenshot(Image image);   // write/download image, then unload it
 
     void RefreshEventList();  // rescan assets/events for *.json files
     void LoadEvent(int index);// load eventFiles[index] into state.event + scene
