@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.20)
 # Rename APP_NAME to start your own project. It is used as the executable name,
 # the window title, and the web output filename (APP_NAME.html / .js / .wasm).
 set(APP_NAME VELOvis3)
-project(${APP_NAME} LANGUAGES CXX)
+project(${APP_NAME} LANGUAGES C CXX)   # C for the video codec libraries
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -93,13 +93,53 @@ CPMAddPackage(
         "JSON_BuildTests OFF"
 )
 
+# ─── Video encoders (single-header, public domain / CC0) ───────────────────────
+# minih264 (H.264 encoder) + minimp4 (MP4 muxer) for MP4, gif-h for GIF. Each is
+# one header, so fetch just that file at a pinned commit (checked by hash):
+# the minih264 repository alone is ~80 MB of test vectors.
+CPMAddPackage(
+    NAME minih264
+    URL https://raw.githubusercontent.com/lieff/minih264/5d2b0058143ae225a7eb9664bba1f7324ab4a098/minih264e.h
+    URL_HASH SHA256=2e1741fd7eebd067d44410d089f7616f7283766fe79304d202a6ee94a4f7d365
+    DOWNLOAD_ONLY YES
+    DOWNLOAD_NO_EXTRACT YES
+)
+CPMAddPackage(
+    NAME minimp4
+    URL https://raw.githubusercontent.com/lieff/minimp4/741a704744895416258daef4a789965c528130c2/minimp4.h
+    URL_HASH SHA256=3af7a268623aa1ba87a3e78d596aaf05bbdbec5cd5fe37c5ef67e2629691e494
+    DOWNLOAD_ONLY YES
+    DOWNLOAD_NO_EXTRACT YES
+)
+CPMAddPackage(
+    NAME gifh
+    URL https://raw.githubusercontent.com/charlietangora/gif-h/05dd65662f03f10880070f1a673f271a267b2fe8/gif.h
+    URL_HASH SHA256=4c60307f90f69884378584bb701ffd33d63d519811241cce07894d2d5bfa9906
+    DOWNLOAD_ONLY YES
+    DOWNLOAD_NO_EXTRACT YES
+)
+
+# The two C implementations live in separate translation units: the libraries
+# share internal names.
+add_library(video_codecs STATIC
+    src/minih264_impl.c
+    src/minimp4_impl.c
+)
+target_include_directories(video_codecs PUBLIC
+    ${minih264_SOURCE_DIR}
+    ${minimp4_SOURCE_DIR}
+    ${gifh_SOURCE_DIR}
+)
+
 # ─── Main executable ───────────────────────────────────────────────────────────
 add_executable(${APP_NAME}
     src/main.cpp
     src/App.cpp
+    src/CameraOrbit.cpp
     src/EventReader.cpp
     src/GpuBatch.cpp
     src/EventScene.cpp
+    src/VideoEncoder.cpp
 )
 target_include_directories(${APP_NAME} PRIVATE src)
 target_link_libraries(${APP_NAME} PRIVATE
@@ -107,6 +147,7 @@ target_link_libraries(${APP_NAME} PRIVATE
     imgui_lib
     rlimgui_lib
     nlohmann_json::nlohmann_json
+    video_codecs
 )
 
 # ─── Emscripten / Web build ────────────────────────────────────────────────────
