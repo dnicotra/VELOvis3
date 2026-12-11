@@ -4,6 +4,7 @@
 #include "imgui.h"
 #include "raymath.h"
 #include <cstdio>
+#include <cfloat>
 #include <cmath>
 #include <algorithm>
 #include <ctime>
@@ -44,6 +45,28 @@ EM_JS(void, download_file, (const char* namePtr, const unsigned char* dataPtr, i
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
+// Offers a file from the in-memory filesystem as a download, reading it from
+// there directly so a large video is never copied onto the wasm heap.
+// Returns 0 on failure.
+EM_JS(int, download_fs_file, (const char* pathPtr, const char* mimePtr), {
+    try {
+        const path = UTF8ToString(pathPtr);
+        const blob = new Blob([FS.readFile(path)], { type: UTF8ToString(mimePtr) });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = path.split('/').pop();
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        // Generous delay: revoking early can cancel a large download in some browsers.
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        return 1;
+    } catch (e) {
+        console.error(e);
+        return 0;
+    }
+});
 #endif
 
 // Image formats supported by this raylib build's ExportImage() (see config.h:
@@ -58,7 +81,63 @@ static const ScreenshotFormat kScreenshotFormats[] = {
 };
 static constexpr int kScreenshotFormatCount = (int)(sizeof(kScreenshotFormats) / sizeof(kScreenshotFormats[0]));
 
-static std::string ScreenshotName(int serial, const char* ext)
+// ─── Video export options ──────────────────────────────────────────────────────
+// Indexed by VideoFormat. GIF frame delays are whole hundredths of a second and
+// browsers stretch anything under 2/100 s, so GIF tops out at 50 fps.
+struct VideoFormatInfo { const char* label; const char* ext; const char* mime; int maxFps; };
+static const VideoFormatInfo kVideoFormats[] = {
+    { "MP4 (H.264)", ".mp4", "video/mp4", 60 },
+    { "GIF",         ".gif", "image/gif", 50 },
+};
+static const int kVideoFpsOptions[] = {15, 20, 24, 25, 30, 50, 60};
+
+// Output size relative to the canvas. Scaling down also smooths edges, as the
+// capture is filtered rather than subsampled.
+struct VideoScale { const char* label; float factor; };
+static const VideoScale kVideoScales[] = {
+    {"100%", 1.0f}, {"75%", 0.75f}, {"50%", 0.5f}, {"33%", 1.0f / 3.0f}, {"25%", 0.25f},
+};
+
+// MP4 quality presets as H.264 quantisers (lower = better and larger).
+struct VideoQuality { const char* label; int qp; };
+static const VideoQuality kVideoQualities[] = {
+    {"Standard", 26}, {"High", 20}, {"Very high", 15},
+};
+
+enum VideoLength { VIDEO_LENGTH_ORBIT = 0, VIDEO_LENGTH_FIXED, VIDEO_LENGTH_MANUAL, VIDEO_LENGTH_COUNT };
+static const char* const kVideoLengths[] = {"One orbit (loops)", "Fixed length", "Until stopped"};
+
+static const char* const kOrbitAxes[]     = {"Vertical (y)", "Beam (z)", "Horizontal (x)"};
+static const char* const kOrbitPivots[]   = {"Event centre", "Origin (0,0,0)"};
+static const char* const kOrbitPatterns[] = {"Continuous", "Swing"};
+static_assert(sizeof(kOrbitAxes)     / sizeof(*kOrbitAxes)     == ORBIT_AXIS_COUNT,    "orbit axis names out of sync");
+static_assert(sizeof(kOrbitPivots)   / sizeof(*kOrbitPivots)   == ORBIT_PIVOT_COUNT,   "orbit pivot names out of sync");
+static_assert(sizeof(kOrbitPatterns) / sizeof(*kOrbitPatterns) == ORBIT_PATTERN_COUNT, "orbit pattern names out of sync");
+static_assert(sizeof(kVideoLengths)  / sizeof(*kVideoLengths)  == VIDEO_LENGTH_COUNT,  "video length names out of sync");
+
+template <typename T, int N> static constexpr int CountOf(const T (&)[N]) { return N; }
+
+static int VideoFps(const AppState& s)
+{
+    const int f = s.videoFormat;
+    return std::min(s.videoFps[f], kVideoFormats[f].maxFps);
+}
+
+// Output frame size for a framebuffer: scaled, even (H.264 4:2:0 needs it),
+// and for MP4 small enough for the encoder's largest level.
+static void VideoFrameSize(const AppState& s, int fbW, int fbH, int& w, int& h)
+{
+    const bool mp4 = s.videoFormat == (int)VideoFormat::MP4;
+    float factor = kVideoScales[s.videoScale[s.videoFormat]].factor;
+    for (;;) {
+        w = std::max(16, (int)(fbW * factor) & ~1);
+        h = std::max(16, (int)(fbH * factor) & ~1);
+        if (!mp4 || ((w + 15) / 16) * ((h + 15) / 16) <= VideoEncoder::kMaxMp4Macroblocks) return;
+        factor *= 0.98f;
+    }
+}
+
+static std::string CaptureFileName(int serial, const char* ext)
 {
     std::time_t now = std::time(nullptr);
     std::tm tm{};
@@ -150,6 +229,8 @@ App::App()
 
 App::~App()
 {
+    if (recording)
+        StopRecording();   // keep what was captured when the window closes mid-recording
     rlImGuiShutdown();
     CloseWindow();
 }
@@ -206,6 +287,15 @@ static Vector3 ForwardDir(float yaw, float pitch)
     return Vector3{cp * sinf(yaw), sinf(pitch), cp * cosf(yaw)};
 }
 
+static Vector3 BoxCenter(const BoundingBox& bb)
+{
+    return Vector3{
+        (bb.min.x + bb.max.x) * 0.5f,
+        (bb.min.y + bb.max.y) * 0.5f,
+        (bb.min.z + bb.max.z) * 0.5f,
+    };
+}
+
 void App::UpdateViewScale()
 {
     if (scene.Empty()) return;
@@ -219,16 +309,52 @@ void App::FrameEvent()
     if (scene.Empty()) return;
     UpdateViewScale();
 
-    const BoundingBox bb = scene.Bounds();
-    const Vector3 center = {
-        (bb.min.x + bb.max.x) * 0.5f,
-        (bb.min.y + bb.max.y) * 0.5f,
-        (bb.min.z + bb.max.z) * 0.5f,
-    };
+    const Vector3 center = BoxCenter(scene.Bounds());
 
     // Keep the current look direction; back the eye off so the whole event fits.
+    // The framing is in the fly camera's own frame, so also unwind any orbit
+    // rotation (smoothly, alongside the eased camera move).
     const float dist = state.viewScale * 1.2f + 1.0f;
     state.camPos = Vector3Subtract(center, Vector3Scale(ForwardDir(state.camYaw, state.camPitch), dist));
+    camOrbit.ResetView(true);
+}
+
+// ─── Automatic orbit ─────────────────────────────────────────────────────────
+
+Vector3 App::OrbitPivot() const
+{
+    if (state.orbit.pivot == ORBIT_PIVOT_ORIGIN || scene.Empty())
+        return Vector3{0.0f, 0.0f, 0.0f};
+    return BoxCenter(scene.Bounds());
+}
+
+void App::SetOrbitEnabled(bool on)
+{
+    if (on == state.orbit.enabled) return;
+    state.orbit.enabled = on;
+    // A fresh start (rather than resuming while it is still easing to a stop)
+    // begins a new cycle, so a swing is centred on the current view.
+    if (on && !camOrbit.Moving()) {
+        camOrbit.Restart();
+        if (state.orbit.aimAtPivot)
+            AimAtOrbitPivot();
+    }
+}
+
+// Turns the fly camera (its goal pose, so the eased view swings round) to look
+// straight at the pivot, keeping the eye where it is.
+void App::AimAtOrbitPivot()
+{
+    const Vector3 eye = camOrbit.Point(state.camPos);
+    Vector3 dir = Vector3Subtract(OrbitPivot(), eye);
+    const float len = Vector3Length(dir);
+    if (len < 1e-3f) return;
+    dir = camOrbit.InverseDirection(Vector3Scale(dir, 1.0f / len));   // into the fly camera's frame
+
+    const float yaw = atan2f(dir.x, dir.z);
+    // Take the short way round from the current heading.
+    state.camYaw  += remainderf(yaw - state.camYaw, 2.0f * PI);
+    state.camPitch = fmaxf(-1.55f, fminf(1.55f, asinf(fmaxf(-1.0f, fminf(1.0f, dir.y)))));
 }
 
 // ─── Input ───────────────────────────────────────────────────────────────────
@@ -239,6 +365,15 @@ void App::HandleEvents()
         CloseWindow();
     if (IsKeyPressed(KEY_F12))
         RequestScreenshot();
+    if (IsKeyPressed(KEY_F9)) {
+        if (recording) StopRecording();
+        else           StartRecording();
+    }
+    // O toggles the orbit, unless a text field has the keyboard or a loop
+    // recording depends on the orbit running.
+    if (IsKeyPressed(KEY_O) && !ImGui::GetIO().WantCaptureKeyboard &&
+        !IsKeyDown(KEY_LEFT_CONTROL) && !(recording && recLoop))
+        SetOrbitEnabled(!state.orbit.enabled);
 
 #ifdef __EMSCRIPTEN__
     // The shell resizes the canvas framebuffer (physical pixels) whenever the
@@ -261,6 +396,12 @@ void App::HandleEvents()
 
 void App::Update()
 {
+    // A loop recording steps the orbit by exactly 1/N of a cycle per frame
+    // (none on the first), so frame N would be frame 0 again.
+    if (recording && recLoop)
+        camOrbit.Step(state.orbit, OrbitPivot(), recFrames == 0 ? 0.0f : recLoopStep);
+    else
+        camOrbit.Update(state.orbit, OrbitPivot(), frameDt);
     UpdateFlyCamera();
     scene.Update();   // rebuild any layer batches marked dirty by the UI
 }
@@ -318,7 +459,7 @@ void App::SaveScreenshot(Image image)
     screenshotPending = false;
 
     const ScreenshotFormat& fmt = kScreenshotFormats[state.screenshotFormat];
-    const std::string fileName = ScreenshotName(++screenshotSerial, fmt.ext);
+    const std::string fileName = CaptureFileName(++screenshotSerial, fmt.ext);
 
 #ifdef __EMSCRIPTEN__
     // No in-memory export exists for non-PNG formats in this raylib build, so
@@ -347,6 +488,176 @@ void App::SaveScreenshot(Image image)
 #endif
 
     UnloadImage(image);
+}
+
+// ─── Video recording ───────────────────────────────────────────────────────────
+
+void App::StartRecording()
+{
+    if (recording || !state.hasEvent) return;
+
+    const int fmt = state.videoFormat;
+    const int fps = VideoFps(state);
+    int w = 0, h = 0;
+    VideoFrameSize(state, GetRenderWidth(), GetRenderHeight(), w, h);
+
+    int   target   = 0;       // frames to capture; 0 = until stopped
+    bool  loop     = false;
+    float loopStep = 0.0f;
+    if (state.videoLength == VIDEO_LENGTH_ORBIT) {
+        const float cycle = CameraOrbit::CycleSeconds(state.orbit);
+        if (cycle <= 0.0f) {
+            recStatus = "Set an orbit speed to record an orbit";
+            recStatusError = true;
+            return;
+        }
+        // Exactly 1/target of a cycle per frame: the frame after the last
+        // would repeat the first, so the video loops seamlessly.
+        target   = std::max(2, (int)lroundf(cycle * fps));
+        loop     = true;
+        loopStep = 2.0f * PI / (float)target;
+    } else if (state.videoLength == VIDEO_LENGTH_FIXED) {
+        target = std::max(1, (int)lroundf(state.videoSeconds * fps));
+    }
+
+    VideoOptions opt;
+    opt.format    = (VideoFormat)fmt;
+    opt.width     = w;
+    opt.height    = h;
+    opt.fps       = fps;
+    opt.mp4Qp     = kVideoQualities[state.videoQuality].qp;
+    opt.gifDither = state.videoGifDither;
+
+    const std::string name = CaptureFileName(++videoSerial, kVideoFormats[fmt].ext);
+    std::string error;
+    if (!video.Open(name, opt, error)) {
+        recStatus = "Could not start recording: " + error;
+        recStatusError = true;
+        printf("%s\n", recStatus.c_str());
+        fflush(stdout);
+        return;
+    }
+
+    recording   = true;
+    recFrames   = 0;
+    recTarget   = target;
+    recWidth    = w;
+    recHeight   = h;
+    recFps      = fps;
+    recLoop     = loop;
+    recLoopStep = loopStep;
+    recStatus.clear();
+    recSavedPath.clear();
+    recStatusError = false;
+
+    if (loop) {
+        // Run the orbit for the loop (it is put back afterwards), and start
+        // from a settled camera so nothing but the orbit moves between frames.
+        recOrbitWasOn = state.orbit.enabled;
+        if (!state.orbit.enabled) {
+            state.orbit.enabled = true;
+            camOrbit.Restart();
+            if (state.orbit.aimAtPivot)
+                AimAtOrbitPivot();
+        }
+        state.camSmoothInit = false;   // snap the eased camera onto its goal
+        if (camOrbit.Resetting())
+            camOrbit.ResetView(false); // and finish any reset-view blend now
+    }
+
+    // Show the recording at its real speed while the encoder keeps up.
+    SetFramePacing(fps);
+    printf("Recording %s: %d x %d at %d fps\n", name.c_str(), w, h, fps);
+    fflush(stdout);
+}
+
+// Leaves recording mode: normal frame rate, and the orbit as it was before a
+// loop recording turned it on.
+void App::EndRecording()
+{
+    recording = false;
+    SetFramePacing(0);
+    if (recLoop && !recOrbitWasOn) {
+        state.orbit.enabled = false;
+        camOrbit.Halt();   // the loop ended where it began: stop there, no ease-out
+    }
+    recLoop = false;
+}
+
+void App::StopRecording()
+{
+    if (!recording) return;
+    EndRecording();
+
+    const std::string path   = video.Path();
+    const int         frames = video.FrameCount();
+    std::string error;
+    if (!video.Close(error)) {
+        recStatus = "Recording failed: " + error;
+        recStatusError = true;
+        printf("%s\n", recStatus.c_str());
+        fflush(stdout);
+        return;
+    }
+
+    std::error_code ec;
+    const double mb = (double)std::filesystem::file_size(path, ec) / (1024.0 * 1024.0);
+    char summary[96];
+    std::snprintf(summary, sizeof(summary), "%d frames, %.1f s, %.1f MB",
+                  frames, frames / (float)recFps, ec ? 0.0 : mb);
+
+#ifdef __EMSCRIPTEN__
+    const char* mime = kVideoFormats[(int)video.Options().format].mime;
+    const bool downloaded = download_fs_file(path.c_str(), mime) != 0;
+    remove(path.c_str());
+    recStatus = (downloaded ? "Downloaded " : "Download failed: ") + path + " (" + summary + ")";
+    recStatusError = !downloaded;
+#else
+    recStatus = "Saved " + path + " (" + summary + ")";
+    recStatusError = false;
+    recSavedPath = std::filesystem::absolute(path, ec).string();
+#endif
+    printf("%s\n", recStatus.c_str());
+    fflush(stdout);
+}
+
+// Appends the scene just drawn (no GUI yet) to the video.
+void App::CaptureVideoFrame()
+{
+    Image frame = LoadImageFromScreen();
+    if (frame.width != recWidth || frame.height != recHeight)
+        ImageResize(&frame, recWidth, recHeight);   // scaled output, or the window was resized
+
+    std::string error;
+    const bool ok = frame.data && video.AddFrame((const unsigned char*)frame.data, error);
+    UnloadImage(frame);
+    if (!ok) {
+        EndRecording();   // the encoder has already discarded the file
+        recStatus = "Recording failed: " + error;
+        recStatusError = true;
+        printf("%s\n", recStatus.c_str());
+        fflush(stdout);
+        return;
+    }
+    if (++recFrames == recTarget) {
+        // Take the loop's last step too, so the view ends exactly where it
+        // began (and an orbit that keeps running carries on seamlessly).
+        if (recLoop)
+            camOrbit.Step(state.orbit, OrbitPivot(), recLoopStep);
+        StopRecording();
+    }
+}
+
+void App::SetFramePacing(int fps)
+{
+#ifdef __EMSCRIPTEN__
+    // The browser drives the loop: a timer at the video rate while recording,
+    // otherwise the display's animation frames.
+    if (fps > 0) emscripten_set_main_loop_timing(EM_TIMING_SETTIMEOUT, (int)lroundf(1000.0f / fps));
+    else         emscripten_set_main_loop_timing(EM_TIMING_RAF, 1);
+#else
+    SetTargetFPS(fps > 0 ? fps : 60);
+#endif
 }
 
 void App::UpdateFlyCamera()
@@ -445,7 +756,7 @@ void App::UpdateFlyCamera()
     // WASD/QE: fly the eye. Speed scales with the scene extent so it stays usable
     // across the very elongated detector. Ctrl is reserved for shortcuts.
     if (!io.WantCaptureKeyboard && !IsKeyDown(KEY_LEFT_CONTROL)) {
-        const float spd = state.viewScale * state.moveSpeed * slow * GetFrameTime();
+        const float spd = state.viewScale * state.moveSpeed * slow * frameDt;
         Vector3 move = {0, 0, 0};
         if (IsKeyDown(KEY_W)) move = Vector3Add(move, Vector3Scale(forward, spd));
         if (IsKeyDown(KEY_S)) move = Vector3Subtract(move, Vector3Scale(forward, spd));
@@ -460,7 +771,7 @@ void App::UpdateFlyCamera()
     // 1 - e^(-k*dt) is framerate-independent and never overshoots; rotation eases
     // a touch faster than translation so aiming stays responsive while movement
     // and re-framing glide. Snap on the first frame to avoid a startup swoop.
-    const float dt = GetFrameTime();
+    const float dt = frameDt;
     if (!state.camSmoothInit) {
         state.camPosR = state.camPos;
         state.camYawR = state.camYaw;
@@ -474,10 +785,11 @@ void App::UpdateFlyCamera()
         state.camPitchR += (state.camPitch - state.camPitchR) * aRot;
     }
 
+    // Carry the fly camera's pose round the orbit (identity when not orbiting).
     const Vector3 rForward = ForwardDir(state.camYawR, state.camPitchR);
-    state.camera.position = state.camPosR;
-    state.camera.target   = Vector3Add(state.camPosR, rForward);
-    state.camera.up       = Vector3{0, 1, 0};
+    state.camera.position = camOrbit.Point(state.camPosR);
+    state.camera.target   = Vector3Add(state.camera.position, camOrbit.Direction(rForward));
+    state.camera.up       = camOrbit.Direction(Vector3{0, 1, 0});
 }
 
 // ─── Drawing ─────────────────────────────────────────────────────────────────
@@ -504,6 +816,202 @@ void App::DrawScene()
     }
 
     EndMode3D();
+}
+
+void App::DrawOrbitGui()
+{
+    if (!ImGui::CollapsingHeader("Orbit"))
+        return;
+
+    OrbitSettings& o = state.orbit;
+    // A loop recording needs the same orbit from its first frame to its last.
+    const bool locked = recording && recLoop;
+    ImGui::BeginDisabled(locked);
+
+    bool on = o.enabled;
+    if (ImGui::Checkbox("Auto orbit", &on))
+        SetOrbitEnabled(on);
+    if (!mobileLayout) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(O)");
+    }
+
+    ImGui::Combo("Axis", &o.axis, kOrbitAxes, ORBIT_AXIS_COUNT);
+    ImGui::SetItemTooltip("Vertical: turntable round the event\n"
+                          "Beam: round the beam line, rolling the view\n"
+                          "Horizontal: tumble end over end");
+    ImGui::Combo("Pivot", &o.pivot, kOrbitPivots, ORBIT_PIVOT_COUNT);
+    ImGui::SetItemTooltip("Point the axis passes through: the centre of the hits, "
+                          "or the nominal interaction point");
+    ImGui::Combo("Motion", &o.pattern, kOrbitPatterns, ORBIT_PATTERN_COUNT);
+    ImGui::SetItemTooltip("Continuous: keep turning\nSwing: rock back and forth about the starting view");
+    ImGui::SliderFloat("Speed", &o.speed, 1.0f, 180.0f, "%.0f deg/s", ImGuiSliderFlags_Logarithmic);
+    if (o.pattern == ORBIT_PATTERN_SWING) {
+        ImGui::SetItemTooltip("Peak speed of the swing");
+        ImGui::SliderFloat("Swing", &o.swingAngle, 5.0f, 180.0f, "+/- %.0f deg");
+    }
+    ImGui::Checkbox("Reverse", &o.reverse);
+    ImGui::SameLine();
+    ImGui::Checkbox("Ease in/out", &o.smooth);
+    ImGui::SetItemTooltip("Speed up and slow down gently when starting and stopping");
+    ImGui::Checkbox("Face pivot on start", &o.aimAtPivot);
+    ImGui::SetItemTooltip("Turn to look at the pivot when the orbit starts, so the event stays centred");
+
+    ImGui::EndDisabled();
+
+    ImGui::TextDisabled(o.pattern == ORBIT_PATTERN_SWING ? "One swing: %.1f s" : "One turn: %.1f s",
+                        CameraOrbit::CycleSeconds(o));
+    ImGui::TextDisabled("Camera controls still work while orbiting");
+}
+
+void App::DrawVideoGui()
+{
+    if (!ImGui::CollapsingHeader("Video export"))
+        return;
+
+    ImGui::BeginDisabled(recording);   // settings are fixed once a recording starts
+
+    if (ImGui::BeginCombo("Format", kVideoFormats[state.videoFormat].label)) {
+        for (int i = 0; i < CountOf(kVideoFormats); ++i)
+            if (ImGui::Selectable(kVideoFormats[i].label, i == state.videoFormat))
+                state.videoFormat = i;
+        ImGui::EndCombo();
+    }
+    const int fmt = state.videoFormat;
+    const bool mp4 = fmt == (int)VideoFormat::MP4;
+
+    int outW = 0, outH = 0;
+    VideoFrameSize(state, GetRenderWidth(), GetRenderHeight(), outW, outH);
+    char sizePreview[48];
+    std::snprintf(sizePreview, sizeof(sizePreview), "%s  (%d x %d)",
+                  kVideoScales[state.videoScale[fmt]].label, outW, outH);
+    if (ImGui::BeginCombo("Size", sizePreview)) {
+        for (int i = 0; i < CountOf(kVideoScales); ++i)
+            if (ImGui::Selectable(kVideoScales[i].label, i == state.videoScale[fmt]))
+                state.videoScale[fmt] = i;
+        ImGui::EndCombo();
+    }
+    ImGui::SetItemTooltip("Relative to the window. Video uses the window's shape: resize it to change.");
+
+    char fpsPreview[16];
+    std::snprintf(fpsPreview, sizeof(fpsPreview), "%d fps", VideoFps(state));
+    if (ImGui::BeginCombo("Frame rate", fpsPreview)) {
+        for (int f : kVideoFpsOptions) {
+            char label[16];
+            std::snprintf(label, sizeof(label), "%d fps", f);
+            const bool allowed = f <= kVideoFormats[fmt].maxFps;
+            if (ImGui::Selectable(label, f == VideoFps(state),
+                                  allowed ? 0 : ImGuiSelectableFlags_Disabled))
+                state.videoFps[fmt] = f;
+        }
+        ImGui::EndCombo();
+    }
+    if (!mp4)
+        ImGui::SetItemTooltip("GIF players slow down anything faster than 50 fps");
+
+    if (mp4) {
+        if (ImGui::BeginCombo("Quality", kVideoQualities[state.videoQuality].label)) {
+            for (int i = 0; i < CountOf(kVideoQualities); ++i)
+                if (ImGui::Selectable(kVideoQualities[i].label, i == state.videoQuality))
+                    state.videoQuality = i;
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("Higher quality keeps fine tracks sharper but makes larger files");
+    } else {
+        ImGui::Checkbox("Dither", &state.videoGifDither);
+        ImGui::SetItemTooltip("Smoother colour gradients, but noticeably larger files");
+    }
+
+    ImGui::Combo("Length", &state.videoLength, kVideoLengths, VIDEO_LENGTH_COUNT);
+    if (state.videoLength == VIDEO_LENGTH_ORBIT)
+        ImGui::SetItemTooltip("Exactly one orbit at the orbit settings above; the video loops "
+                              "seamlessly. Turns the orbit on for the recording if it is off.");
+    if (state.videoLength == VIDEO_LENGTH_FIXED)
+        ImGui::SliderFloat("Seconds", &state.videoSeconds, 1.0f, 120.0f, "%.0f s",
+                           ImGuiSliderFlags_Logarithmic);
+
+    ImGui::EndDisabled();
+
+    // What the chosen length works out to, as StartRecording() will compute it.
+    const int fps = VideoFps(state);
+    if (state.videoLength == VIDEO_LENGTH_ORBIT) {
+        const float cycle = CameraOrbit::CycleSeconds(state.orbit);
+        const int   n     = std::max(2, (int)lroundf(cycle * fps));
+        ImGui::TextDisabled("%d frames, %.1f s", n, n / (float)fps);
+    } else if (state.videoLength == VIDEO_LENGTH_FIXED) {
+        const int n = std::max(1, (int)lroundf(state.videoSeconds * fps));
+        ImGui::TextDisabled("%d frames", n);
+    }
+
+    if (!recording) {
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.55f, 0.12f, 0.12f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.18f, 0.18f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.85f, 0.22f, 0.22f, 1.0f));
+        if (ImGui::Button("Record"))
+            StartRecording();
+        ImGui::PopStyleColor(3);
+        if (!mobileLayout) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(F9)");
+        }
+    } else {
+        if (ImGui::Button("Stop"))
+            StopRecording();
+        ImGui::SameLine();
+        if (recTarget > 0) {
+            char progress[32];
+            std::snprintf(progress, sizeof(progress), "%d / %d", recFrames, recTarget);
+            ImGui::ProgressBar(recFrames / (float)recTarget, ImVec2(-FLT_MIN, 0.0f), progress);
+        } else {
+            ImGui::Text("%.1f s recorded", recFrames / (float)recFps);
+        }
+    }
+
+    if (!recStatus.empty()) {
+        if (recStatusError)
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.3f, 1.0f));
+        ImGui::TextWrapped("%s", recStatus.c_str());
+        if (recStatusError)
+            ImGui::PopStyleColor();
+        else if (!recSavedPath.empty())
+            ImGui::SetItemTooltip("%s", recSavedPath.c_str());
+    }
+}
+
+// A small badge at the top of the view while recording, with its own stop
+// button: the control panel may be collapsed (it starts so on phones).
+void App::DrawRecordingOverlay()
+{
+    if (!recording) return;
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + 8.0f * dpiScale),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.7f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
+    if (ImGui::Begin("##recording", nullptr, flags)) {
+        // Blinking dot, drawn to sit on the text line.
+        const float lineH = ImGui::GetTextLineHeight();
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const bool lit = fmodf((float)GetTime(), 1.0f) < 0.6f;
+        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + lineH * 0.4f, p.y + lineH * 0.5f), lineH * 0.32f,
+                                                    lit ? IM_COL32(235, 45, 45, 255) : IM_COL32(235, 45, 45, 70));
+        ImGui::Dummy(ImVec2(lineH * 0.8f, lineH));
+        ImGui::SameLine();
+
+        const float t = recFrames / (float)recFps;
+        if (recTarget > 0)
+            ImGui::Text("REC  %d:%04.1f / %d:%04.1f", (int)t / 60, fmodf(t, 60.0f),
+                        (int)(recTarget / (float)recFps) / 60, fmodf(recTarget / (float)recFps, 60.0f));
+        else
+            ImGui::Text("REC  %d:%04.1f", (int)t / 60, fmodf(t, 60.0f));
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Stop"))
+            StopRecording();
+    }
+    ImGui::End();
 }
 
 void App::DrawGui()
@@ -621,13 +1129,20 @@ void App::DrawGui()
         }
     }
 
+    // ─── Orbit and video export sections ─────────────────────────────────────────
+    if (state.hasEvent) {
+        DrawOrbitGui();
+        DrawVideoGui();
+    }
+
     // ─── Layers section: fully customizable per-layer appearance ──────────────────
     if (state.hasEvent)
         scene.DrawInspectorUI();
 
     if (!mobileLayout) {
         ImGui::Separator();
-        ImGui::TextDisabled("F12 screenshot  -  Ctrl+Q to quit");
+        ImGui::TextDisabled("F12 screenshot  -  F9 record video");
+        ImGui::TextDisabled("O orbit  -  Ctrl+Q to quit");
     }
 
     ImGui::End();
@@ -641,6 +1156,9 @@ void App::DrawGui()
 void App::Frame()
 {
     HandleEvents();
+    // The animation clock: real time, except while recording, when each frame
+    // is exactly one video frame (the first shows the view as it already is).
+    frameDt = !recording ? GetFrameTime() : (recFrames == 0 ? 0.0f : 1.0f / (float)recFps);
     Update();
 
     BeginDrawing();
@@ -657,6 +1175,8 @@ void App::Frame()
     // Capture before the GUI is drawn so the panel never appears in the image.
     if (screenshotPending)
         SaveScreenshot(LoadImageFromScreen());
+    if (recording)
+        CaptureVideoFrame();
 
     rlImGuiBegin();
 #ifdef __EMSCRIPTEN__
@@ -665,6 +1185,7 @@ void App::Frame()
     ImGui::GetIO().DisplaySize = { (float)SW(), (float)SH() };
 #endif
     DrawGui();
+    DrawRecordingOverlay();
     rlImGuiEnd();
 
     EndDrawing();
