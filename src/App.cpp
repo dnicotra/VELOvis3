@@ -151,6 +151,10 @@ App::App()
 App::~App()
 {
     rlImGuiShutdown();
+    // Free the scene's GPU meshes while the GL context still exists. Members
+    // are destroyed only after this body returns, i.e. after CloseWindow(), and
+    // a GpuBatch destroyed then would UnloadMesh() on a dead context (segfault).
+    scene.Clear();
     CloseWindow();
 }
 
